@@ -1,0 +1,112 @@
+name: SG350H 固件编译
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 * * *'
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/build-sg350h.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-sg350h-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 同步上游并编译 SG350H
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: 同步上游源码
+        uses: actions/checkout@v4
+        with:
+          repository: fxfall/ZWRT
+          ref: master
+          fetch-depth: 1
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: 更新并安装 feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 配置 SG350H 与全部 8 个内置可选插件
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+          CONFIG_PACKAGE_luci-app-zte-iptv=y
+          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_luci-app-flowproxy=y
+          CONFIG_PACKAGE_dae=y
+          CONFIG_PACKAGE_mcfast=y
+          CONFIG_PACKAGE_luci-app-fwupdate=y
+          CONFIG_PACKAGE_luci-app-lxc=y
+          CONFIG_PACKAGE_luci-theme-aerowrt=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          CONFIG_KERNEL_BPF_EVENTS=y
+          EOF
+          make defconfig
+
+          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y$' .config
+          for package in \
+            luci-app-zte-iptv luci-app-prism luci-app-flowproxy dae mcfast \
+            luci-app-fwupdate luci-app-lxc luci-theme-aerowrt; do
+            if ! grep -q "^CONFIG_PACKAGE_${package}=y$" .config; then
+              echo "错误：${package} 未能进入最终配置，可能存在依赖或目标配置冲突。"
+              exit 1
+            fi
+          done
+          echo 'SG350H 目标及八个可选插件均已选中。'
+
+      - name: 下载源码包
+        run: make download -j"$(nproc)"
+
+      - name: 编译固件和软件包
+        run: make -j"$(nproc)"
+
+      - name: 检查固件产物
+        run: |
+          IMAGE_DIR='bin/targets/zte/zx279133'
+          if [ ! -d "$IMAGE_DIR" ]; then
+            echo "错误：没有找到固件目录 $IMAGE_DIR"
+            exit 1
+          fi
+          find "$IMAGE_DIR" -maxdepth 2 -type f -print
+          if ! find "$IMAGE_DIR" -maxdepth 2 -type f \
+            \( -name '*sg350h*' -o -name '*SG350H*' \) | grep -q .; then
+            echo '错误：输出目录中没有找到 SG350H 固件文件。'
+            exit 1
+          fi
+
+      - name: 上传固件与软件包
+        uses: actions/upload-artifact@v4
+        with:
+          name: SG350H-firmware-${{ github.run_number }}
+          path: |
+            bin/targets/zte/zx279133/**
+            bin/packages/**
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
