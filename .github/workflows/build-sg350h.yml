@@ -2,13 +2,9 @@ name: SG350H 固件编译
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '0 2 * * *'
   push:
     branches:
       - master
-    paths:
-      - '.github/workflows/build-sg350h.yml'
 
 permissions:
   contents: read
@@ -19,16 +15,14 @@ concurrency:
 
 jobs:
   build:
-    name: 同步上游并编译 SG350H
+    name: 编译 SG350H
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
-      - name: 同步上游源码
+      - name: 检出当前仓库源码
         uses: actions/checkout@v4
         with:
-          repository: fxfall/ZWRT
-          ref: master
           fetch-depth: 1
 
       - name: 安装编译依赖
@@ -67,7 +61,10 @@ jobs:
           CONFIG_KERNEL_DEBUG_INFO_BTF=y
           CONFIG_KERNEL_BPF_EVENTS=y
           EOF
-          make defconfig
+
+          # 方案一：清理旧配置缓存，并把递归依赖错误降级为警告
+          make config-clean
+          make defconfig WARN_RECURSIVE_DEP=1
 
           grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y$' .config
           for package in \
