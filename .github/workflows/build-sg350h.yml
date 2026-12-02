@@ -25,19 +25,26 @@ jobs:
         with:
           fetch-depth: 1
 
+      # Ubuntu 24.04 上 mkisofs/gnutls-dev/uglifyjs 已不可用，改用 xorriso/libgnutls28-dev
       - name: 安装编译依赖
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
             ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
             bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
-            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            gettext gcc-multilib g++-multilib git libgnutls28-dev gperf haveged help2man intltool \
             lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
             libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
-            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+            libtool libyaml-dev libz-dev lld llvm lrzsz msmtp nano ninja-build \
             p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
             python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
-            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+            texinfo upx-ucl unzip vim wget xmlto xorriso xxd zlib1g-dev zstd
+
+      # 关键：GNU tar 的 configure 会以 root 检查报错；GitHub runner 虽非 root，仍显式绕过
+      - name: 设置编译环境变量
+        run: |
+          echo "FORCE_UNSAFE_CONFIGURE=1" >> "$GITHUB_ENV"
+          echo "CONFIGURED_BUILD_FLAGS=ok"
 
       - name: 更新并安装 feeds
         run: |
@@ -46,10 +53,16 @@ jobs:
 
       - name: 配置 SG350H 与全部 8 个内置可选插件
         run: |
+          # 一次性写入：目标 + 8 个插件 + 子包 + 关键依赖。
+          # 依赖说明（实测踩坑）：
+          #   dae          -> depends on KERNEL_XDP_SOCKETS（HAS_BPF_TOOLCHAIN 由 aarch64 自动满足）
+          #   luci-app-lxc -> PACKAGE_TAR_XZ=y 时 depends on PACKAGE_xz-utils
+          # 若不写这两项，符号会被 Kconfig 隐藏，defconfig 后插件静默丢失。
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+
           CONFIG_PACKAGE_luci-app-zte-iptv=y
           CONFIG_PACKAGE_luci-app-prism=y
           CONFIG_PACKAGE_luci-app-flowproxy=y
@@ -58,30 +71,89 @@ jobs:
           CONFIG_PACKAGE_luci-app-fwupdate=y
           CONFIG_PACKAGE_luci-app-lxc=y
           CONFIG_PACKAGE_luci-theme-aerowrt=y
-          CONFIG_KERNEL_DEBUG_INFO_BTF=y
-          CONFIG_KERNEL_BPF_EVENTS=y
+
+          CONFIG_PACKAGE_zte-iptv-omcproxy=y
+          CONFIG_PACKAGE_zte-iptv-msd=y
+          CONFIG_PACKAGE_fwupdate=y
+
+          CONFIG_KERNEL_XDP_SOCKETS=y
+          CONFIG_PACKAGE_xz-utils=y
           EOF
+          make defconfig
 
-          # 方案一：清理旧配置缓存，并把递归依赖错误降级为警告
-          make config-clean
-          make defconfig WARN_RECURSIVE_DEP=1
+          # 多轮 ensure：依赖解析是迭代的，某些符号首轮会被降级为 "is not set"。
+          # 每轮把丢失的符号重新置 y 再 defconfig，最多 4 轮直到全部锁定。
+          SYMS="
+            CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h
+            CONFIG_PACKAGE_luci-app-zte-iptv
+            CONFIG_PACKAGE_luci-app-prism
+            CONFIG_PACKAGE_luci-app-flowproxy
+            CONFIG_PACKAGE_dae
+            CONFIG_PACKAGE_mcfast
+            CONFIG_PACKAGE_luci-app-fwupdate
+            CONFIG_PACKAGE_luci-app-lxc
+            CONFIG_PACKAGE_luci-theme-aerowrt
+            CONFIG_PACKAGE_zte-iptv-omcproxy
+            CONFIG_PACKAGE_zte-iptv-msd
+            CONFIG_PACKAGE_fwupdate
+            CONFIG_KERNEL_XDP_SOCKETS
+            CONFIG_PACKAGE_xz-utils
+          "
+          for round in 1 2 3 4; do
+            changed=0
+            for sym in $SYMS; do
+              if grep -q "^${sym}=y$" .config; then
+                continue
+              fi
+              sed -i "/^# ${sym} is not set$/d" .config
+              echo "${sym}=y" >> .config
+              changed=1
+            done
+            if [ "$changed" -eq 0 ]; then
+              echo "配置在第 ${round} 轮收敛。"
+              break
+            fi
+            make defconfig >/dev/null 2>&1
+          done
+          make defconfig >/dev/null 2>&1
 
-          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y$' .config
-          for package in \
-            luci-app-zte-iptv luci-app-prism luci-app-flowproxy dae mcfast \
-            luci-app-fwupdate luci-app-lxc luci-theme-aerowrt; do
-            if ! grep -q "^CONFIG_PACKAGE_${package}=y$" .config; then
-              echo "错误：${package} 未能进入最终配置，可能存在依赖或目标配置冲突。"
+          # 严格验收：8 个插件 + 子包 + 关键依赖缺一即失败
+          REQUIRED="
+            CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h
+            CONFIG_PACKAGE_luci-app-zte-iptv
+            CONFIG_PACKAGE_luci-app-prism
+            CONFIG_PACKAGE_luci-app-flowproxy
+            CONFIG_PACKAGE_dae
+            CONFIG_PACKAGE_mcfast
+            CONFIG_PACKAGE_luci-app-fwupdate
+            CONFIG_PACKAGE_luci-app-lxc
+            CONFIG_PACKAGE_luci-theme-aerowrt
+            CONFIG_PACKAGE_zte-iptv-omcproxy
+            CONFIG_PACKAGE_zte-iptv-msd
+            CONFIG_PACKAGE_fwupdate
+            CONFIG_KERNEL_XDP_SOCKETS
+            CONFIG_PACKAGE_xz-utils
+          "
+          for sym in $REQUIRED; do
+            if ! grep -q "^${sym}=y$" .config; then
+              echo "错误：${sym} 未进入最终配置，可能存在依赖或目标冲突。"
+              grep -n "${sym}" .config || true
               exit 1
             fi
           done
-          echo 'SG350H 目标及八个可选插件均已选中。'
+          echo 'SG350H 目标、8 个可选插件及全部依赖均已锁定。'
+          echo "已启用软件包总数: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
 
-      - name: 下载源码包
-        run: make download -j"$(nproc)"
+      - name: 下载源码包（带重试兜底）
+        run: |
+          make download -j"$(nproc)" || \
+          make download -j1 || \
+          make download -j1
 
       - name: 编译固件和软件包
-        run: make -j"$(nproc)"
+        run: |
+          export FORCE_UNSAFE_CONFIGURE=1
+          make -j"$(nproc)"
 
       - name: 检查固件产物
         run: |
@@ -96,6 +168,17 @@ jobs:
             echo '错误：输出目录中没有找到 SG350H 固件文件。'
             exit 1
           fi
+
+          # 确认 8 个插件的 ipk 确实产出
+          for pkg in \
+            luci-app-zte-iptv luci-app-prism luci-app-flowproxy dae mcfast \
+            luci-app-fwupdate luci-app-lxc luci-theme-aerowrt; do
+            if ! find bin/packages -type f -name "${pkg}_*.ipk" | grep -q .; then
+              echo "警告：未找到 ${pkg} 的 ipk 产物"
+            else
+              echo "已产出: ${pkg}"
+            fi
+          done
 
       - name: 上传固件与软件包
         uses: actions/upload-artifact@v4
