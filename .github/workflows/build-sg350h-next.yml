@@ -1,0 +1,446 @@
+name: SG350H 固件编译（next 分支 · 全插件 + MaoFan 主题）
+
+on:
+  workflow_dispatch:
+    inputs:
+      with_maofan:
+        description: '集成 MaoFan 主题与仪表盘'
+        required: false
+        type: boolean
+        default: true
+  push:
+    branches:
+      - next
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-sg350h-next-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEVICE: star_sg350h
+  TZ: Asia/Shanghai
+  WITH_MAOFAN: ${{ github.event.inputs.with_maofan || 'true' }}
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 3G
+  CCACHE_COMPRESS: true
+  CCACHE_COMPILERCHECK: content
+  OUT_DIR: bin/targets/zte/zx279133
+
+jobs:
+  build:
+    name: 同步 next 分支并编译 SG350H（8 插件 + MaoFan 主题）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: 同步 next 分支源码
+        uses: actions/checkout@v4
+        with:
+          repository: fxfall/ZWRT
+          ref: next
+          fetch-depth: 1
+
+      - name: 解析构建日期与源码基线
+        id: base
+        run: |
+          echo "date=$(date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          echo "stamp=$(date +%Y%m%d-%H%M%S)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "commit_date=$(git log -1 --format=%cd --date=short)" >> "$GITHUB_OUTPUT"
+          echo "commit_subject=$(git log -1 --format=%s)" >> "$GITHUB_OUTPUT"
+          echo "--- 源码基线 ---"
+          git log -1 --format='%H%n%ad%n%s'
+
+      - name: 释放 runner 磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules
+          sudo apt-get clean
+          sudo docker image prune --all --force || true
+          df -h /
+
+      # 恢复上次编译产出的 host 工具（含 llvm-bpf）、交叉工具链与下载好的源码包。
+      # 命中规则：
+      #   - 精确命中（key 完全一致）-> cache-hit=true，校准时间戳后几乎全量跳过重编
+      #   - 部分命中（restore-keys 前缀匹配）-> 恢复旧缓存但不校准，由 make 增量重建
+      # key 刻意不含 workflow 自身：改脚本（哪怕只加注释）不应让工具链缓存无谓失效。
+      # 保留 tools/toolchain/include/target 的 hash：这些源码真变了能感知到，避免用旧工具链编固件。
+      - name: 恢复工具链与 host 工具缓存
+        id: cache-toolchain
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir
+            build_dir/host
+            build_dir/toolchain-*
+          key: toolchain-v4-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'tools/**', 'toolchain/**', 'include/**', 'rules.mk', 'target/linux/zte/**', 'package/zte/**') }}
+          restore-keys: |
+            toolchain-v4-${{ env.DEVICE }}-
+            toolchain-v4-
+
+      - name: 校准缓存时间戳（仅精确命中时）
+        if: steps.cache-toolchain.outputs.cache-hit == 'true'
+        run: |
+          # GitHub 每次 checkout 刷新源码时间戳，若不处理，
+          # make 会认为缓存里的 stamp 过期，llvm-bpf 等 host 工具仍被重编。
+          n=0
+          while IFS= read -r -d '' f; do
+            touch "$f" && n=$((n+1))
+          done < <(find build_dir staging_dir -type f \
+            \( -name '.built' -o -name '.configured' -o -name '.installed' \
+               -o -name '.prepared' -o -name '.patched' \) -print0 2>/dev/null)
+          echo "已校准 ${n} 个 stamp 文件时间戳，host 工具与工具链将直接复用。"
+          echo "校验 llvm-bpf 缓存: $(ls -d build_dir/host/llvm-project-* 2>/dev/null | head -1)"
+
+      # ccache key 末尾带 run_id：每轮都是新 key 确保新缓存能写入，
+      # restore-keys 前缀命中上一轮的 ccache，实现滚动更新（绕过缓存 key 不可覆盖的限制）。
+      - name: 恢复 ccache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-v2-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**', 'package/zte/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-v2-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**', 'package/zte/**') }}-
+            ccache-v2-${{ env.DEVICE }}-
+
+      - name: 恢复下载包缓存
+        id: cache-dl
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-v3-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'package/zte/**') }}
+          restore-keys: |
+            dl-v3-${{ env.DEVICE }}-
+
+      - name: 清理损坏的下载文件
+        run: |
+          mkdir -p dl
+          find dl -type f -size -1k -delete 2>/dev/null || true
+          echo "dl 目录文件数: $(find dl -type f | wc -l)"
+
+      # Ubuntu 24.04 上 mkisofs/gnutls-dev/uglifyjs 已不可用，改用 xorriso/libgnutls28-dev
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git libgnutls28-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo upx-ucl unzip vim wget xmlto xorriso xxd zlib1g-dev zstd
+
+      - name: 配置 git 认证
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          git config --global advice.detachedHead false
+          echo "GIT_TERMINAL_PROMPT=0" >> "$GITHUB_ENV"
+
+      # 关键：GNU tar 的 configure 会以 root 检查报错；GitHub runner 虽非 root，仍显式绕过
+      - name: 设置编译环境变量
+        run: |
+          echo "FORCE_UNSAFE_CONFIGURE=1" >> "$GITHUB_ENV"
+          mkdir -p "$CCACHE_DIR"
+          echo "CONFIGURED_BUILD_FLAGS=ok"
+
+      # next 分支默认 LAN 192.168.1.1 定义在 package/base-files/files/bin/config_generate
+      - name: 修改默认 LAN 地址为 10.1.6.8
+        run: |
+          CFG=package/base-files/files/bin/config_generate
+          if [ ! -f "$CFG" ]; then
+            echo "错误：找不到 $CFG"
+            exit 1
+          fi
+          grep -n '192.168.1.1' "$CFG"
+          sed -i 's/192\.168\.1\.1/10.1.6.8/g' "$CFG"
+          echo '=== 修改后 ==='
+          grep -n '10.1.6.8' "$CFG"
+          if grep -q '192\.168\.1\.1' "$CFG"; then
+            echo "错误：LAN 地址修改失败，仍存在 192.168.1.1"
+            exit 1
+          fi
+          echo '默认 LAN 地址已改为 10.1.6.8'
+
+      # MaoFan 主题必须在 feeds install 之前放入 package/，才能被 Kconfig 扫描到。
+      - name: 注入 MaoFan 主题与仪表盘
+        if: ${{ env.WITH_MAOFAN == 'true' }}
+        run: |
+          set -e
+          echo "拉取 MaoFan 主题源码..."
+          git clone --depth 1 https://github.com/huladabang/luci-theme-maofan.git /tmp/maofan
+          if [ -d "/tmp/maofan/packages" ]; then
+            cp -r /tmp/maofan/packages/* package/
+            echo "已复制 MaoFan packages/ 下的子包到 package/"
+          else
+            cp -r /tmp/maofan package/luci-theme-maofan
+            echo "已将 MaoFan 仓库整体放入 package/luci-theme-maofan"
+          fi
+          ls -d package/*maofan* package/luci-theme-maofan 2>/dev/null || true
+
+      - name: 更新并安装 feeds（失败自动降级）
+        run: |
+          set -e
+          if ! ./scripts/feeds update -a; then
+            echo "::warning::feeds update 失败，去掉 ^sha 固定版本后重试"
+            sed -i -E 's#^(src-git \S+ https?://\S+\.git)\^[0-9a-f]+#\1#' feeds.conf.default
+            ./scripts/feeds update -a
+          fi
+          ./scripts/feeds install -a
+
+      - name: 配置 SG350H、8 个插件与 MaoFan 主题
+        env:
+          BUILD_DATE: ${{ steps.base.outputs.date }}
+        run: |
+          # 一次性写入：目标 + 8 个插件 + 子包 + 关键依赖 + MaoFan + ccache + 版本号。
+          # 依赖说明（实测踩坑）：
+          #   dae          -> depends on KERNEL_XDP_SOCKETS（HAS_BPF_TOOLCHAIN 由 aarch64 自动满足）
+          #   luci-app-lxc -> PACKAGE_TAR_XZ=y 时 depends on PACKAGE_xz-utils
+          # 若不写这两项，符号会被 Kconfig 隐藏，defconfig 后插件静默丢失。
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+
+          CONFIG_PACKAGE_luci-app-zte-iptv=y
+          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_luci-app-flowproxy=y
+          CONFIG_PACKAGE_dae=y
+          CONFIG_PACKAGE_mcfast=y
+          CONFIG_PACKAGE_luci-app-fwupdate=y
+          CONFIG_PACKAGE_luci-app-lxc=y
+          CONFIG_PACKAGE_luci-theme-aerowrt=y
+
+          CONFIG_PACKAGE_zte-iptv-omcproxy=y
+          CONFIG_PACKAGE_zte-iptv-msd=y
+          CONFIG_PACKAGE_fwupdate=y
+
+          CONFIG_KERNEL_XDP_SOCKETS=y
+          CONFIG_PACKAGE_xz-utils=y
+
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          EOF
+
+          # MaoFan 主题与仪表盘（可选开关）
+          MAOFAN_PKGS=""
+          if [ "${WITH_MAOFAN}" = "true" ]; then
+            MAOFAN_PKGS="luci-theme-maofan luci-app-maofan maofan-data maofan-stun nlbwmon"
+            for p in $MAOFAN_PKGS; do
+              echo "CONFIG_PACKAGE_${p}=y" >> .config
+            done
+            echo "已选装 MaoFan 主题与仪表盘: ${MAOFAN_PKGS}"
+          fi
+
+          make defconfig
+
+          # 多轮 ensure：依赖解析是迭代的，某些符号首轮会被降级为 "is not set"。
+          # 每轮把丢失的符号重新置 y 再 defconfig，最多 4 轮直到全部锁定。
+          SYMS="
+            CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h
+            CONFIG_PACKAGE_luci-app-zte-iptv
+            CONFIG_PACKAGE_luci-app-prism
+            CONFIG_PACKAGE_luci-app-flowproxy
+            CONFIG_PACKAGE_dae
+            CONFIG_PACKAGE_mcfast
+            CONFIG_PACKAGE_luci-app-fwupdate
+            CONFIG_PACKAGE_luci-app-lxc
+            CONFIG_PACKAGE_luci-theme-aerowrt
+            CONFIG_PACKAGE_zte-iptv-omcproxy
+            CONFIG_PACKAGE_zte-iptv-msd
+            CONFIG_PACKAGE_fwupdate
+            CONFIG_KERNEL_XDP_SOCKETS
+            CONFIG_PACKAGE_xz-utils
+          "
+          for round in 1 2 3 4; do
+            changed=0
+            for sym in $SYMS; do
+              if grep -q "^${sym}=y$" .config; then
+                continue
+              fi
+              sed -i "/^# ${sym} is not set$/d" .config
+              echo "${sym}=y" >> .config
+              changed=1
+            done
+            if [ "$changed" -eq 0 ]; then
+              echo "配置在第 ${round} 轮收敛。"
+              break
+            fi
+            make defconfig >/dev/null 2>&1
+          done
+          make defconfig >/dev/null 2>&1
+
+          # 严格验收：8 个插件 + 子包 + 关键依赖缺一即失败。
+          # MaoFan 相关包为软验收：clone 结构差异可能导致部分包子目录不存在，只警告不 fail。
+          REQUIRED="
+            CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h
+            CONFIG_PACKAGE_luci-app-zte-iptv
+            CONFIG_PACKAGE_luci-app-prism
+            CONFIG_PACKAGE_luci-app-flowproxy
+            CONFIG_PACKAGE_dae
+            CONFIG_PACKAGE_mcfast
+            CONFIG_PACKAGE_luci-app-fwupdate
+            CONFIG_PACKAGE_luci-app-lxc
+            CONFIG_PACKAGE_luci-theme-aerowrt
+            CONFIG_PACKAGE_zte-iptv-omcproxy
+            CONFIG_PACKAGE_zte-iptv-msd
+            CONFIG_PACKAGE_fwupdate
+            CONFIG_KERNEL_XDP_SOCKETS
+            CONFIG_PACKAGE_xz-utils
+          "
+          for sym in $REQUIRED; do
+            if ! grep -q "^${sym}=y$" .config; then
+              echo "::error::${sym} 未进入最终配置，可能存在依赖或目标冲突。"
+              grep -n "${sym}" .config || true
+              exit 1
+            fi
+          done
+
+          skipped_maofan=""
+          if [ "${WITH_MAOFAN}" = "true" ]; then
+            for p in $MAOFAN_PKGS; do
+              if grep -q "^CONFIG_PACKAGE_${p}=y$" .config; then
+                echo "  ✓ MaoFan 组件已选: $p"
+              else
+                skipped_maofan="${skipped_maofan} $p"
+                echo "  ✗ MaoFan 组件未选（包可能不存在）: $p"
+              fi
+            done
+          fi
+
+          # 写入固件版本号（defconfig 之后追加，避免被覆盖）
+          printf 'CONFIG_VERSION_NUMBER="25.12.1-next-%s"\n' "${BUILD_DATE}" >> .config
+          grep -q '^CONFIG_VERSION_NUMBER="25.12.1-next-'"${BUILD_DATE}"'"$' .config \
+            || { echo "::error::版本号写入失败"; exit 1; }
+
+          echo 'SG350H 目标、8 个可选插件及全部依赖均已锁定。'
+          echo "已启用软件包总数: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
+          grep '^CONFIG_VERSION_NUMBER=' .config
+
+          # 生成构建摘要
+          {
+            echo "### SG350H 编译配置摘要"
+            echo ""
+            echo "| 项目 | 内容 |"
+            echo "| --- | --- |"
+            echo "| 源码分支 | next |"
+            echo "| 源码基线 | ${{ steps.base.outputs.short }} (${{ steps.base.outputs.commit_date }}) |"
+            echo "| 机型 | star_sg350h |"
+            echo "| 默认 LAN | 10.1.6.8 |"
+            echo "| 固件版本 | 25.12.1-next-${BUILD_DATE} |"
+            echo "| MaoFan 主题 | ${WITH_MAOFAN} |"
+            echo "| 启用包数 | $(grep -c '^CONFIG_PACKAGE_.*=y$' .config) |"
+            echo ""
+            echo "**8 个可选插件**"
+            for p in luci-app-zte-iptv luci-app-prism luci-app-flowproxy dae mcfast luci-app-fwupdate luci-app-lxc luci-theme-aerowrt; do
+              echo "- ${p}: 已选"
+            done
+            if [ -n "${skipped_maofan}" ]; then
+              echo ""
+              echo "**MaoFan 未编入组件**：${skipped_maofan}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 下载源码包（并行失败自动单线程 V=s 重试）
+        run: |
+          set -o pipefail
+          make download -j"$(nproc)" 2>&1 | tail -n 50 || {
+            echo "::warning::并行下载失败，清理小文件后单线程 V=s 重试"
+            find dl -type f -size -1k -delete 2>/dev/null || true
+            make download -j1 V=s 2>&1 | tail -n 80
+          }
+
+      - name: 编译固件和软件包（并行失败自动单线程 V=s 重试）
+        run: |
+          set -e -o pipefail
+          export FORCE_UNSAFE_CONFIGURE=1
+          make -j"$(( $(nproc) + 1 ))" 2>&1 | tee build.log || {
+            echo "::warning::并行编译失败，单线程 V=s 重试（日志追加到 build.log）"
+            make -j1 V=s 2>&1 | tee -a build.log
+          }
+
+      - name: 检查固件产物与关键配置
+        env:
+          BUILD_DATE: ${{ steps.base.outputs.date }}
+        run: |
+          IMAGE_DIR='bin/targets/zte/zx279133'
+          if [ ! -d "$IMAGE_DIR" ]; then
+            echo "::error::没有找到固件目录 $IMAGE_DIR"
+            exit 1
+          fi
+          find "$IMAGE_DIR" -maxdepth 2 -type f -print
+          if ! find "$IMAGE_DIR" -maxdepth 2 -type f \
+            \( -name '*sg350h*' -o -name '*SG350H*' \) | grep -q .; then
+            echo "::error::输出目录中没有找到 SG350H 固件文件。"
+            exit 1
+          fi
+
+          # 确认 8 个插件的 ipk 确实产出
+          for pkg in \
+            luci-app-zte-iptv luci-app-prism luci-app-flowproxy dae mcfast \
+            luci-app-fwupdate luci-app-lxc luci-theme-aerowrt; do
+            if ! find bin/packages -type f -name "${pkg}_*.ipk" | grep -q .; then
+              echo "警告：未找到 ${pkg} 的 ipk 产物"
+            else
+              echo "已产出: ${pkg}"
+            fi
+          done
+
+          # 确认 MaoFan 组件 ipk
+          if [ "${WITH_MAOFAN}" = "true" ]; then
+            echo '=== MaoFan 主题产物 ==='
+            find bin/packages -type f \( -name 'luci-theme-maofan*.ipk' -o -name 'luci-app-maofan*.ipk' -o -name 'maofan-*.ipk' \) -print || true
+          fi
+
+          # 校验固件内默认 LAN 地址
+          echo '=== 校验固件内默认 LAN 地址 ==='
+          grep -n '10.1.6.8' package/base-files/files/bin/config_generate
+
+          # 校验版本号真正进入 rootfs
+          REL=$(find build_dir -maxdepth 5 -path "*/root-*/etc/openwrt_release" | head -n 1)
+          if [ -n "${REL}" ]; then
+            echo "=== 校验固件版本号: ${REL} ==="
+            cat "${REL}"
+            if grep -q "25.12.1-next-${BUILD_DATE}" "${REL}"; then
+              echo "版本号正确"
+            else
+              echo "::error::版本号未进入固件"
+              exit 1
+            fi
+          else
+            echo "::warning::未找到 openwrt_release，跳过版本号校验"
+          fi
+
+      - name: 上传固件与软件包
+        uses: actions/upload-artifact@v4
+        with:
+          name: SG350H-next-firmware-${{ github.run_number }}
+          path: |
+            bin/targets/zte/zx279133/**
+            bin/packages/**
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: 生成构建日志摘要
+        if: always()
+        run: |
+          tail -n 5000 build.log > build-tail.log 2>/dev/null || true
+
+      - name: 上传构建日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-SG350H-next-${{ github.run_number }}
+          path: build-tail.log
+          if-no-files-found: ignore
+          retention-days: 7
