@@ -24,9 +24,11 @@ env:
   TZ: Asia/Shanghai
   WITH_MAOFAN: ${{ github.event.inputs.with_maofan || 'true' }}
   CCACHE_DIR: ${{ github.workspace }}/.ccache
-  CCACHE_MAXSIZE: 3G
+  CCACHE_MAXSIZE: 4G
   CCACHE_COMPRESS: true
   CCACHE_COMPILERCHECK: content
+  # 忽略 __FILE__/__DATE__/__TIME__ 等每次编译必变的宏，显著提升命中率
+  CCACHE_SLOPPINESS: file_macro,locale,time_macros
   OUT_DIR: bin/targets/zte/zx279133
 
 jobs:
@@ -363,11 +365,16 @@ jobs:
         run: |
           set -e -o pipefail
           export FORCE_UNSAFE_CONFIGURE=1
+          # 编译前清零 ccache 统计，便于本次运行单独观测命中率
+          ccache -z || true
           make -j"$(( $(nproc) + 1 ))" 2>&1 | tee build.log || {
             echo "::warning::并行编译失败，单线程 V=s 重试（日志追加到 build.log）"
             make -j1 V=s 2>&1 | tee -a build.log
           }
-
+          # 输出本次编译的 ccache 命中率，验证缓存是否生效
+          echo "===== ccache 命中率统计 ====="
+          ccache -s || true
+          
       - name: 检查固件产物与关键配置
         env:
           BUILD_DATE: ${{ steps.base.outputs.date }}
