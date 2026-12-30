@@ -226,6 +226,15 @@ struct zte_nnp_woe_band_ctx {
 	u32 rx_ddone_max_us;
 };
 
+#define ZTE_NNP_WOE_BA_BAR_SLOTS	64U
+
+struct zte_nnp_ba_bar_entry {
+	u16 wcid;
+	u16 ssn;
+	u8  tid;
+	u8  valid;
+};
+
 struct zte_nnp_woe_dev {
 	struct device *dev;
 	bool is_zx279132;
@@ -247,6 +256,8 @@ struct zte_nnp_woe_dev {
 	int tx_irqs[ZTE_NNP_WOE_MAX_BANDS];
 	int rx_irqs[ZTE_NNP_WOE_MAX_BANDS];
 	bool tx_irq_requested;
+	bool tx_irq_ok[ZTE_NNP_WOE_MAX_BANDS];
+	bool rx_irq_ok[ZTE_NNP_WOE_MAX_BANDS];
 
 	struct mutex lease_lock;
 	enum zte_nnp_woe_profile active_prof;
@@ -267,6 +278,18 @@ struct zte_nnp_woe_dev {
 	spinlock_t ba_downgrade_lock;
 	u8   ba_downgrade_mask[NNP_WIFI_MAX_WCID];
 	struct work_struct ba_downgrade_work;
+	struct mutex ba_session_lock;
+	spinlock_t ba_bar_lock;
+	bool ba_bar_closing;
+	u8   ba_bar_rr;
+	u8   ba_bar_busy_mask[NNP_WIFI_MAX_WCID];
+	struct zte_nnp_ba_bar_entry ba_bar_q[ZTE_NNP_WOE_BA_BAR_SLOTS];
+	struct work_struct ba_bar_work;
+	u64  rx_ba_bar_queued;
+	u64  rx_ba_bar_done;
+	u64  rx_ba_bar_coalesced;
+	u64  rx_ba_bar_suppressed;
+	u64  rx_ba_bar_overflow;
 	struct notifier_block netdev_nb;
 	bool netdev_nb_registered;
 	struct work_struct bridge_resync_work;
@@ -334,6 +357,9 @@ void zte_nnp_woe_hw_band_set_enable(struct zte_nnp_woe_band_ctx *b, bool en);
 int  zte_nnp_woe132_rx_mcode_register(struct zte_nnp_woe_dev *w);
 void zte_nnp_woe132_rx_mcode_unregister(struct zte_nnp_woe_dev *w);
 void zte_nnp_wed_ba_downgrade_work_fn(struct work_struct *work);
+void zte_nnp_wed_ba_bar_work_fn(struct work_struct *work);
+void zte_nnp_wed_ba_bar_quiesce(struct zte_nnp_woe_dev *w);
+void zte_nnp_wed_ba_bar_rearm(struct zte_nnp_woe_dev *w);
 void zte_nnp_wed_bridge_resync_work_fn(struct work_struct *work);
 int  zte_nnp_wed_netdev_event(struct notifier_block *nb,
 			      unsigned long event, void *ptr);
@@ -346,6 +372,7 @@ int  zte_nnp_woe_tx_band_seed(struct zte_nnp_woe_band_ctx *bc);
 void zte_nnp_woe_tx_band_enter_ser(struct zte_nnp_woe_band_ctx *bc);
 void zte_nnp_woe_tx_band_quiesce(struct zte_nnp_woe_band_ctx *bc);
 u32  zte_nnp_woe_tx_poll_tkpla(struct zte_nnp_woe_dev *w, u32 budget);
+u32  zte_nnp_woe_band_live_inflight(struct zte_nnp_woe_band_ctx *bc);
 int  zte_nnp_woe_txfree_token(struct zte_nnp_woe_dev *w, u16 token_id);
 int  zte_nnp_woe_txfree_batch(struct zte_nnp_woe_dev *w, const u16 *tokens,
 			      u16 count);
@@ -402,6 +429,8 @@ struct zte_wed_sta_fdb_msg {
 	struct net_device *ndev;
 };
 
+#define ZTE_WED_WIRED_PRESSURE_V1_LEN	16
+
 struct zte_wed_wired_pressure_msg {
 	u32 bmu_free;
 	u32 bmu_total;
@@ -409,7 +438,8 @@ struct zte_wed_wired_pressure_msg {
 	u8  tx_pause;
 	u8  rx_pause;
 	u8  pressure_level;
-	u8  tok_pressure;	/* min(255, WOE hw tok_inflight >> 3) */
+	u8  tok_pressure;	/* [0..100] max per-band WOE HW token occupancy % */
+	u8  band_tok_pressure[4]; /* [0..100] per-band occupancy % (bands 0..3) */
 };
 
 typedef void (*zte_wed_rx_punt_fn_t)(struct mtk_wed_device *wed, u8 band_idx,
