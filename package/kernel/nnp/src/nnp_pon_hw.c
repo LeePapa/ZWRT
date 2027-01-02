@@ -18,6 +18,7 @@
 #include "nnp_pon_hw.h"
 #include "nnp_kmod.h"
 #include "nnp_coord.h"
+#include "nnp_soe_ipsec.h"
 
 static const char *nnp_pon_mode_name(u8 mode);
 
@@ -2615,6 +2616,7 @@ static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
 		unsigned int i;
 		u32 act;
 		u8 prev_st;
+		bool tcont_changed = false;
 
 		if (!(readl(pon->pon_base + 0x5851cU) & BIT(0)))
 			break;
@@ -2691,10 +2693,30 @@ static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
 				 pon->ploam_fsm.onu_state, nid);
 		}
 		if (act & NNP_PON_ACT_PROG_TCONT) {
-			(void)nnp_pon_provision_tcont(
-				pon, pon->ploam_out.tcont_slot,
-				pon->ploam_out.tcont_alloc_id,
-				pon->ploam_out.tcont_enable != 0U);
+			u8 tc_slot = pon->ploam_out.tcont_slot;
+			bool tc_en = pon->ploam_out.tcont_enable != 0U;
+			bool prev_valid = false;
+			u16 prev_aid = 0U;
+			u8 prev_def = 0U;
+
+			if (tc_slot <= NNP_PON_MAX_UOPC_DATA_TCONTS) {
+				spin_lock_irqsave(&pon->lock, flags);
+				prev_valid = pon->tconts[tc_slot].valid;
+				prev_aid = pon->tconts[tc_slot].alloc_id;
+				prev_def = pon->default_tcont;
+				spin_unlock_irqrestore(&pon->lock, flags);
+			}
+			if (!nnp_pon_provision_tcont(
+				    pon, tc_slot, pon->ploam_out.tcont_alloc_id,
+				    tc_en) &&
+			    tc_slot <= NNP_PON_MAX_UOPC_DATA_TCONTS) {
+				spin_lock_irqsave(&pon->lock, flags);
+				if (pon->tconts[tc_slot].valid != prev_valid ||
+				    pon->tconts[tc_slot].alloc_id != prev_aid ||
+				    pon->default_tcont != prev_def)
+					tcont_changed = true;
+				spin_unlock_irqrestore(&pon->lock, flags);
+			}
 		}
 		if (act & NNP_PON_ACT_PROG_EQD) {
 			u32 raw_eqd = get_unaligned_be32(&ds48[5]);
@@ -2774,7 +2796,10 @@ static void nnp_pon_poll_xgmac_locked(struct nnp_pon_ctx *pon)
 				state_changed = true;
 			}
 			spin_unlock_irqrestore(&pon->lock, flags);
-			nnp_pon_sync_carrier(pon);
+			if (state_changed || tcont_changed ||
+			    (act & (NNP_PON_ACT_PROG_ONUID_OMCC |
+				    NNP_PON_ACT_EMERGENCY_STOP)))
+				nnp_pon_sync_carrier(pon);
 			if (state_changed)
 				nnp_pon_uapi_notify_state(pon);
 		}
@@ -4692,6 +4717,8 @@ static int nnp_pon_probe(struct platform_device *pdev)
 	}
 	netif_carrier_off(ndev);
 	WRITE_ONCE(priv->pon_ndev, ndev);
+	nnp_soe_ipsec_attach_netdev(container_of(priv, struct nnp_kmod_priv, base),
+				    ndev);
 
 	ret = nnp_pon_uapi_register(pon);
 	if (ret) {
@@ -4909,7 +4936,8 @@ int nnp_pon_resolve_offload_uplink(struct nnp_priv *priv, u16 outer_tci,
 
 int nnp_pon_resolve_l2b_uplink(struct nnp_priv *priv, u16 pon_vid,
 			       u16 *out_qid9, u16 *out_gem_id,
-			       u8 *out_pcp, bool *out_rx_only)
+			       u8 *out_pcp, bool *out_rx_only,
+			       bool *out_pon_llid0)
 {
 	struct nnp_pon_ctx *pon;
 	u16 gem_id, tcont, qid, qid9, nflows, i, g;
@@ -4920,7 +4948,8 @@ int nnp_pon_resolve_l2b_uplink(struct nnp_priv *priv, u16 pon_vid,
 	unsigned long flags;
 
 	if (!priv || !out_qid9 || !out_gem_id || !out_pcp || !out_rx_only ||
-	    !priv->has_pon_port || pon_vid == 0U || pon_vid >= 4095U)
+	    !out_pon_llid0 || !priv->has_pon_port || pon_vid == 0U ||
+	    pon_vid >= 4095U)
 		return -EINVAL;
 	pon = READ_ONCE(priv->pon);
 	if (!pon)
@@ -4930,6 +4959,7 @@ int nnp_pon_resolve_l2b_uplink(struct nnp_priv *priv, u16 pon_vid,
 	*out_gem_id = 0U;
 	*out_pcp = 0U;
 	*out_rx_only = false;
+	*out_pon_llid0 = false;
 
 	spin_lock_irqsave(&pon->lock, flags);
 	is_epon = nnp_pon_mode_is_epon(pon->pon_mode);
@@ -4955,19 +4985,43 @@ int nnp_pon_resolve_l2b_uplink(struct nnp_priv *priv, u16 pon_vid,
 
 	if (is_epon) {
 		/*
-		 * EPON hardware TX uses `epon_llid_idx` (`pon->default_data_gem`).
-		 * When `llid == 0`, Stage-5 `s5_pon_tx` treats `r25 == 0` as the
-		 * GPON default GEM sentinel (`0x0401`); gracefully fall back to the
-		 * CPU software bridge without touching Stage-5 microcode WCET.
+		 * Scan configured flows for multicast-only VIDs (`rx_only`)
+		 * while preserving EPON default pass-through behavior when no
+		 * VID-specific flow matches. EPON hardware TX carries
+		 * `epon_llid_idx` (`0..7`) in `pon->default_data_gem`; LLID
+		 * index 0 is valid and signaled via `SDT1_W3_PON_LLID0`
+		 * (`*out_pon_llid0 = true`), requiring `qid9 <= 0x0f`.
 		 */
+		for (i = 0U; i < nflows; ++i) {
+			const struct zte_pon_flow *fl = &pon->uapi_flows[i];
+			u16 f_avid = fl->ani_vid & 0x0fffU;
+			u16 f_uvid = fl->uni_vid & 0x0fffU;
+
+			if (f_avid == 0U && f_uvid == 0U)
+				continue;
+			if (f_avid != pon_vid && f_uvid != pon_vid)
+				continue;
+			if (fl->multicast)
+				matched_mc = true;
+			else
+				matched_uc = true;
+		}
 		spin_unlock_irqrestore(&pon->lock, flags);
-		if (gem_id == 0U || gem_id == 0xffffU)
+		if (!matched_uc && matched_mc) {
+			*out_rx_only = true;
+			return 0;
+		}
+		if (gem_id > 7U || gem_id == 0xffffU)
+			return -EOPNOTSUPP;
+		qid9 = (u16)(((((u16)(tcont & 0x1fU)) << 4) |
+			      (qid & 0x0fU)) & 0x1ffU);
+		if (gem_id == 0U && qid9 > 0x0fU)
 			return -EOPNOTSUPP;
 		*out_gem_id = gem_id;
-		*out_qid9 = (u16)(((((u16)(tcont & 0x1fU)) << 4) |
-				   (qid & 0x0fU)) & 0x1ffU);
+		*out_qid9 = qid9;
 		*out_pcp = 0U;
 		*out_rx_only = false;
+		*out_pon_llid0 = (gem_id == 0U);
 		return 0;
 	}
 
